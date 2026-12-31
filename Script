@@ -1,0 +1,237 @@
+//@version=6
+indicator("Trend Probability Score", shorttitle="TPS", overlay=false, precision=2, max_bars_back=500, max_labels_count=500)
+
+// Inputs
+groupCore = "Core Settings"
+neutralThreshold = input.float(0.20, "Neutral threshold", minval=0.0, maxval=1.0, step=0.05, group=groupCore)
+showTable = input.bool(true, "Show signal table", group=groupCore)
+
+groupTrend = "Trend Inputs"
+emaS_value = input.int(50, minval=1, title="EMA Small - Value", group=groupTrend)
+emaB_value = input.int(200, minval=1, title="EMA Big - Value", group=groupTrend)
+EMA_UpTrend_color = input.color(color.green, title="EMA UpTrend Color", group=groupTrend)
+EMA_DownTrend_color = input.color(#ff0000, title="EMA DownTrend Color", group=groupTrend)
+arrowColorUp = input.color(color.green, title="Arrow Up Color", group=groupTrend)
+arrowColorDown = input.color(#ff0000, title="Arrow Down Color", group=groupTrend)
+arrowSize = input.int(50, minval=1, title="Arrow Size", group=groupTrend)
+smaLen = input.int(200, "Long SMA", minval=1, group=groupTrend)
+adxLen = input.int(14, "ADX length", minval=1, group=groupTrend)
+diLen = input.int(14, "DI Length", minval=1, group=groupTrend)
+adxThreshold = input.float(20.0, "ADX trend threshold", minval=1.0, step=0.5, group=groupTrend)
+supertrendAtrLen = input.int(10, "Supertrend ATR length", minval=1, group=groupTrend)
+supertrendFactor = input.float(3.0, "Supertrend factor", minval=0.1, step=0.1, group=groupTrend)
+
+groupAroon = "Aroon Oscillator"
+aroonLength = input.int(29, "Aroon Length", minval=1, group=groupAroon)
+aroonSmooth = input.int(25, "Smooth", minval=1, group=groupAroon)
+aroonSignalLen = input.int(10, "Signal Line", minval=1, group=groupAroon)
+aroonGainLimit = 10
+aroonMeanReversionSignals = input.bool(true, "Plot Mean Reversion", group=groupAroon)
+aroonTrendSignals = input.bool(true, "Plot Trend Signals", group=groupAroon)
+aroonColorUp = input.color(color.lime, "Up", inline="AroonColor", group=groupAroon)
+aroonColorDown = input.color(color.blue, "Down", inline="AroonColor", group=groupAroon)
+
+groupMomentum = "Momentum Inputs"
+rsiLen = input.int(14, "RSI length", minval=1, group=groupMomentum)
+rsiBull = input.float(55.0, "RSI bullish above", minval=1.0, maxval=99.0, group=groupMomentum)
+rsiBear = input.float(45.0, "RSI bearish below", minval=1.0, maxval=99.0, group=groupMomentum)
+macdFast = input.int(12, "MACD fast", minval=1, group=groupMomentum)
+macdSlow = input.int(26, "MACD slow", minval=1, group=groupMomentum)
+macdSignal = input.int(9, "MACD signal", minval=1, group=groupMomentum)
+stochLen = input.int(14, "Stochastic length", minval=1, group=groupMomentum)
+stochSmooth = input.int(3, "Stochastic smoothing", minval=1, group=groupMomentum)
+cciLen = input.int(20, "CCI length", minval=1, group=groupMomentum)
+
+groupVol = "Volume / Volatility Inputs"
+obvMaLen = input.int(21, "OBV MA length", minval=1, group=groupVol)
+mfiLen = input.int(14, "MFI length", minval=1, group=groupVol)
+ebbSrc = input.source(ohlc4, "EBB source", group=groupVol)
+ebbLen = input.int(21, "EBB timeframe / # of periods", minval=2, group=groupVol)
+ebbOffset = input.int(0, "EBB desired offset (# of bars)", group=groupVol)
+ebbMultiplier = input.float(2.0, "EBB # of STDEVs", minval=0.01, step=0.01, group=groupVol)
+
+// Scoring helpers
+scoreBool(bool bullish) =>
+    bullish ? 1 : -1
+scoreThreshold(float value, float bullLevel, float bearLevel) =>
+    value > bullLevel ? 1 : value < bearLevel ? -1 : 0
+scoreSlope(float value) =>
+    value > value[1] ? 1 : value < value[1] ? -1 : 0
+scoreName(int score) =>
+    score == 1 ? "Bullish" : score == -1 ? "Bearish" : "Neutral"
+scoreColor(int score) =>
+    score == 1 ? color.new(color.lime, 0) : score == -1 ? color.new(color.red, 0) : color.new(color.gray, 0)
+
+zeroLag(float src, simple int length, simple int gainLimit) =>
+    float alpha = 2.0 / (length + 1.0)
+    float ema = na
+    float ec = na
+    float leastError = 1000000.0
+    float bestGain = 0.0
+    ema := na(ema[1]) ? src : alpha * src + (1.0 - alpha) * nz(ema[1])
+    for int value = -gainLimit to gainLimit
+        float gain = value / 10.0
+        ec := na(ec[1]) ? src : alpha * (ema + gain * (src - nz(ec[1]))) + (1.0 - alpha) * nz(ec[1])
+        float error = src - ec
+        if math.abs(error) < leastError
+            leastError := math.abs(error)
+            bestGain := gain
+    ec := na(ec[1]) ? src : alpha * (ema + bestGain * (src - nz(ec[1]))) + (1.0 - alpha) * nz(ec[1])
+    ec
+
+aroonOscillator(simple int length, simple int smooth, simple int gainLimit) =>
+    float aroonDown = 100.0 * (ta.lowestbars(low, length) + length) / length
+    float aroonUp = 100.0 * (ta.highestbars(high, length) + length) / length
+    float src = aroonUp - aroonDown
+    zeroLag(src, smooth, gainLimit)
+
+directionalMovement(simple int length) =>
+    float up = ta.change(high)
+    float down = -ta.change(low)
+    float trueRange = ta.rma(ta.tr, length)
+    float plus = fixnan(100.0 * ta.rma(up > down and up > 0 ? up : 0.0, length) / trueRange)
+    float minus = fixnan(100.0 * ta.rma(down > up and down > 0 ? down : 0.0, length) / trueRange)
+    [plus, minus]
+
+manualAdx(simple int diLength, simple int adxSmoothing) =>
+    [plus, minus] = directionalMovement(diLength)
+    float sum = plus + minus
+    100.0 * ta.rma(math.abs(plus - minus) / (sum == 0 ? 1.0 : sum), adxSmoothing)
+// Indicator calculations
+emaS = ta.ema(close, emaS_value)
+emaB = ta.ema(close, emaB_value)
+EMA_UpTrend = emaS >= emaB
+EMA_DownTrend = emaS < emaB
+smaLong = ta.sma(close, smaLen)
+
+var float emaCrossoverState = na
+if emaCrossoverState == 1
+    emaCrossoverState := na
+else if EMA_UpTrend[1] and EMA_DownTrend
+    emaCrossoverState := -1
+else if emaCrossoverState == -1
+    emaCrossoverState := na
+else if EMA_DownTrend[1] and EMA_UpTrend
+    emaCrossoverState := 1
+
+rsi = ta.rsi(close, rsiLen)
+[macdLine, macdSig, macdHist] = ta.macd(close, macdFast, macdSlow, macdSignal)
+stochKRaw = ta.stoch(close, high, low, stochLen)
+stochK = ta.sma(stochKRaw, stochSmooth)
+stochD = ta.sma(stochK, stochSmooth)
+cci = ta.cci(hlc3, cciLen)
+
+[plusDi, minusDi] = directionalMovement(diLen)
+adx = manualAdx(diLen, adxLen)
+[supertrendLine, supertrendDir] = ta.supertrend(supertrendFactor, supertrendAtrLen)
+
+obv = ta.cum(math.sign(nz(ta.change(close), 0)) * volume)
+obvMa = ta.sma(obv, obvMaLen)
+mfi = ta.mfi(hlc3, mfiLen)
+
+ebbBasis = ta.ema(ebbSrc, ebbLen)
+ebbVariance = math.pow(ebbSrc - ebbBasis, 2)
+ebbSampleVariance = ta.sma(ebbVariance, ebbLen) * ebbLen / (ebbLen - 1)
+ebbStd = math.sqrt(ebbSampleVariance)
+ebbUpper = ebbBasis + ebbMultiplier * ebbStd
+ebbLower = ebbBasis - ebbMultiplier * ebbStd
+
+aroonOsc = aroonOscillator(aroonLength, aroonSmooth, aroonGainLimit)
+aroonSignal = ta.sma(aroonOsc, aroonSignalLen)
+aroonOscNormalized = aroonOsc / 100.0
+aroonSignalNormalized = aroonSignal / 100.0
+adxNormalized = adx / 100.0
+plusDiNormalized = plusDi / 100.0
+minusDiNormalized = minusDi / 100.0
+
+// Individual signals: 1 bullish, -1 bearish, 0 neutral when useful.
+emaCrossScore = scoreBool(EMA_UpTrend)
+priceVsSmaScore = scoreBool(close > smaLong)
+rsiScore = scoreThreshold(rsi, rsiBull, rsiBear)
+macdScore = scoreBool(macdLine > macdSig)
+macdHistScore = scoreSlope(macdHist)
+stochScore = scoreBool(stochK > stochD)
+cciScore = scoreThreshold(cci, 100, -100)
+adxScore = adx > adxThreshold ? scoreBool(plusDi > minusDi) : 0
+supertrendScore = scoreBool(supertrendDir < 0)
+obvScore = scoreBool(obv > obvMa)
+mfiScore = scoreThreshold(mfi, 55, 45)
+ebbScore = close > ebbBasis ? 1 : close < ebbBasis ? -1 : 0
+aroonScore = scoreBool(aroonOsc > 0)
+
+totalScore = emaCrossScore + priceVsSmaScore + rsiScore + macdScore + macdHistScore + stochScore + cciScore + adxScore + supertrendScore + obvScore + mfiScore + ebbScore + aroonScore
+signalCount = 13.0
+trendScore = totalScore / signalCount
+trendProbability = (trendScore + 1.0) / 2.0 * 100.0
+
+state = trendScore > neutralThreshold ? "Bullish" : trendScore < -neutralThreshold ? "Bearish" : "Neutral"
+stateColor = trendScore > neutralThreshold ? color.lime : trendScore < -neutralThreshold ? color.red : color.gray
+
+// Plots
+plot(trendScore, "Mean trend score", color=stateColor, linewidth=3)
+plot(trendProbability, "Bullish probability", color=color.new(color.aqua, 0), display=display.none)
+plot(emaS, color=color.new(EMA_UpTrend ? EMA_UpTrend_color : EMA_DownTrend_color, 0), title="EMA Small", style=plot.style_line, linewidth=1, offset=0, force_overlay=true)
+plot(emaB, color=color.new(EMA_UpTrend ? EMA_UpTrend_color : EMA_DownTrend_color, 0), title="EMA Big", style=plot.style_line, linewidth=2, offset=0, force_overlay=true)
+plot(ebbBasis, color=color.purple, linewidth=2, title="EBB basis", offset=ebbOffset, force_overlay=true)
+plot(ebbUpper, color=color.red, linewidth=2, title="EBB up band", offset=ebbOffset, force_overlay=true)
+plot(ebbLower, color=color.green, linewidth=2, title="EBB down band", offset=ebbOffset, force_overlay=true)
+plotarrow(emaCrossoverState == 1 ? 1 : emaCrossoverState == -1 ? -1 : na, title="Show Arrow on EMAs Cross", colorup=arrowColorUp, colordown=arrowColorDown, maxheight=arrowSize, offset=1, display=display.none)
+plot(adxNormalized, color=color.blue, title="ADX")
+plot(plusDiNormalized, color=color.green, title="DI+")
+plot(minusDiNormalized, color=color.red, title="DI-")
+aroonPlot = plot(aroonOscNormalized, "Aroon Oscillator", color=color.from_gradient(aroonOsc, -80, 80, aroonColorDown, aroonColorUp))
+aroonZeroPlot = plot(0, "Aroon Zero Line", color=color.new(chart.fg_color, 50))
+plot(aroonSignalNormalized, "Aroon Signal Line", color=bar_index % 2 == 0 ? color.new(chart.fg_color, 50) : na)
+fill(aroonPlot, aroonZeroPlot, 0, -1, na, color.new(aroonColorDown, 80))
+fill(aroonPlot, aroonZeroPlot, 1, 0, color.new(aroonColorUp, 80), na)
+plotchar(ta.crossover(aroonOsc, 0) and aroonTrendSignals ? 0 : na, "Aroon Long", "U", location=location.absolute, color=aroonColorUp, size=size.tiny)
+plotchar(ta.crossunder(aroonOsc, 0) and aroonTrendSignals ? 0 : na, "Aroon Short", "D", location=location.absolute, color=aroonColorDown, size=size.tiny)
+plotchar(ta.crossover(aroonOsc, aroonSignal) and aroonMeanReversionSignals ? aroonOscNormalized[1] : na, "Aroon Mean Reversion Up", "o", location=location.absolute, color=aroonColorUp, size=size.tiny, offset=-1)
+plotchar(ta.crossunder(aroonOsc, aroonSignal) and aroonMeanReversionSignals ? aroonOscNormalized[1] : na, "Aroon Mean Reversion Down", "o", location=location.absolute, color=aroonColorDown, size=size.tiny, offset=-1)
+hline(0, "Neutral", color=color.new(color.gray, 65))
+hline(neutralThreshold, "Bullish threshold", color=color.new(color.lime, 65))
+hline(-neutralThreshold, "Bearish threshold", color=color.new(color.red, 65))
+
+bgcolor(ta.crossover(aroonOsc, 0) ? color.new(aroonColorUp, 85) : na)
+bgcolor(ta.crossunder(aroonOsc, 0) ? color.new(aroonColorDown, 85) : na)
+bgcolor(trendScore > neutralThreshold ? color.new(color.lime, 88) : trendScore < -neutralThreshold ? color.new(color.red, 88) : color.new(color.gray, 92))
+
+// Alerts
+alertcondition(ta.crossover(trendScore, neutralThreshold), "Trend turns bullish", "Trend Probability Score crossed into bullish territory.")
+alertcondition(ta.crossunder(trendScore, -neutralThreshold), "Trend turns bearish", "Trend Probability Score crossed into bearish territory.")
+alertcondition(ta.cross(trendScore, 0), "Trend crosses neutral", "Trend Probability Score crossed the neutral line.")
+alertcondition(emaCrossoverState == 1, title="EMA Trend Up", message="EMA Trend Up - {{ticker}} - {{interval}}")
+alertcondition(emaCrossoverState == -1, title="EMA Trend Down", message="EMA Trend Down - {{ticker}} - {{interval}}")
+alertcondition(ta.crossover(aroonOsc, 0), title="Aroon Trend Up", message="Aroon Oscillator crossed above zero - {{ticker}} - {{interval}}")
+alertcondition(ta.crossunder(aroonOsc, 0), title="Aroon Trend Down", message="Aroon Oscillator crossed below zero - {{ticker}} - {{interval}}")
+
+// Table
+var table scoreTable = table.new(position.top_right, 3, 15, border_width=1)
+
+addRow(int row, string label, int score) =>
+    table.cell(scoreTable, 0, row, label, text_color=color.white, bgcolor=color.new(color.black, 0))
+    table.cell(scoreTable, 1, row, str.tostring(score), text_color=color.white, bgcolor=scoreColor(score))
+    table.cell(scoreTable, 2, row, scoreName(score), text_color=color.white, bgcolor=scoreColor(score))
+
+if barstate.islast and showTable
+    table.cell(scoreTable, 0, 0, "Signal", text_color=color.white, bgcolor=color.new(color.black, 0))
+    table.cell(scoreTable, 1, 0, "Score", text_color=color.white, bgcolor=color.new(color.black, 0))
+    table.cell(scoreTable, 2, 0, state + " " + str.tostring(trendProbability, "#.0") + "%", text_color=color.white, bgcolor=stateColor)
+    addRow(1, "EMA cross", emaCrossScore)
+    addRow(2, "Price vs SMA", priceVsSmaScore)
+    addRow(3, "RSI", rsiScore)
+    addRow(4, "MACD line", macdScore)
+    addRow(5, "MACD histogram", macdHistScore)
+    addRow(6, "Stochastic", stochScore)
+    addRow(7, "CCI", cciScore)
+    addRow(8, "ADX / DI", adxScore)
+    addRow(9, "Supertrend", supertrendScore)
+    addRow(10, "OBV", obvScore)
+    addRow(11, "MFI", mfiScore)
+    addRow(12, "EBB basis", ebbScore)
+    addRow(13, "Aroon oscillator", aroonScore)
+    table.cell(scoreTable, 0, 14, "Mean", text_color=color.white, bgcolor=color.new(color.black, 0))
+    table.cell(scoreTable, 1, 14, str.tostring(trendScore, "#.00"), text_color=color.white, bgcolor=stateColor)
+    table.cell(scoreTable, 2, 14, state, text_color=color.white, bgcolor=stateColor)
+if barstate.islast and not showTable
+    table.clear(scoreTable, 0, 0, 2, 14)
